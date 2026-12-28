@@ -1,19 +1,16 @@
 import * as THREE from 'three';
 import { createFigure } from './figure.js';
 import { startTracking } from './hands.js';
-import { clamp, smoothstep } from './filters.js';
+import { clamp } from './filters.js';
 
 const CFG = {
-  hover: 2.3,       // hauteur de flottaison au-dessus de la paume
-  radius: 0.8,      // rayon de la figure (en longueurs de paume)
-  followK: 180,     // réactivité du ressort
-  followC: 16,      // amortissement
-  gravity: 1400,    // gravité quand la 1re main disparaît
-  scaleMin: 0.35,
-  scaleMax: 3.2,
-  idleSpin: 0.9,    // rotation lente au repos (rad/s)
-  spinFriction: 0.7,
-  spinGain: 0.84,
+  maxObjects: 10,
+  gravity: 850,
+  bounce: 0.72,
+  airDrag: 0.992,
+  spinFriction: 0.55,
+  baseRadius: 56,
+  grabRadius: 115,
 };
 
 const video = document.getElementById('cam');
@@ -23,37 +20,167 @@ const statusEl = document.getElementById('status');
 const hud = document.getElementById('hud');
 const sk = skeleton.getContext('2d');
 
+// Canvas caché pour appliquer les filtres du mode Portail
+const fxCanvas = document.createElement('canvas');
+const fxCtx = fxCanvas.getContext('2d', { willReadFrequently: true });
+
 const view = { W: innerWidth, H: innerHeight };
 const renderer = new THREE.WebGLRenderer({ canvas: sceneCanvas, alpha: true, antialias: true });
 renderer.setClearColor(0x000000, 0);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(35, 1, 1, 10000);
-const figure = createFigure(scene);
 
-// --- Particules orbitales autour de la figure -------------------------------
-const PARTICLE_COUNT = 140;
-const pPos = new Float32Array(PARTICLE_COUNT * 3);
-const pData = [];
-for (let i = 0; i < PARTICLE_COUNT; i++) {
-  pData.push({
-    angle: Math.random() * Math.PI * 2,
-    radius: 1.2 + Math.random() * 0.7,
-    speed: (Math.random() > 0.5 ? 1 : -1) * (0.5 + Math.random() * 1.1),
-    yOff: (Math.random() - 0.5) * 1.2,
-  });
+// --- État global ------------------------------------------------------------
+let interactionMode = 'object'; // 'object' ou 'portal'
+let portalFilter = 'invert';    // 'invert' | 'thermal' | 'pixelate' | 'sketch' | 'glitch'
+const FILTERS = ['invert', 'thermal', 'pixelate', 'sketch', 'glitch'];
+const FILTER_LABELS = {
+  invert: 'Négatif',
+  thermal: 'Thermique',
+  pixelate: 'Pixelisé',
+  sketch: 'Croquis',
+  glitch: 'Glitch',
+};
+let materialMode = 'glass';
+
+const bodies = [];
+let grabbedBody = null;
+let prevGrabPos = null;
+let grabVel = { x: 0, y: 0 };
+
+// --- Interface en haut à droite --------------------------------------------
+const panel = document.createElement('div');
+panel.style.cssText = `
+  position: fixed; top: 16px; right: 16px; z-index: 20;
+  display: flex; flex-direction: column; gap: 6px;
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px;
+`;
+panel.innerHTML = `
+  <div style="display:flex; gap:6px; background:rgba(10,12,20,0.72); padding:6px; border-radius:10px; backdrop-filter:blur(8px); border:1px solid rgba(255,255,255,0.14);">
+    <button id="btn-obj" style="padding:5px 10px; border-radius:6px; border:none; cursor:pointer; background:#7df9ff; color:#05060a; font-weight:600;">Objets</button>
+    <button id="btn-portal" style="padding:5px 10px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#e8ecf5;">Portail</button>
+  </div>
+  <div id="obj-controls" style="display:flex; gap:6px; flex-wrap:wrap; background:rgba(10,12,20,0.72); padding:6px; border-radius:10px; backdrop-filter:blur(8px); border:1px solid rgba(255,255,255,0.14);">
+    <button id="btn-add" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:rgba(125,255,178,0.28); color:#b8ffd5;">+ Ajouter [A]</button>
+    <button id="btn-del" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:rgba(255,107,107,0.25); color:#ffb3b3;">Suppr. [X]</button>
+    <button id="btn-clear" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:rgba(255,255,255,0.12); color:#eee;">Vider [C]</button>
+  </div>
+  <div id="mat-controls" style="display:flex; gap:6px; background:rgba(10,12,20,0.72); padding:6px; border-radius:10px; backdrop-filter:blur(8px); border:1px solid rgba(255,255,255,0.14);">
+    <button data-mat="glass" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:rgba(255,255,255,0.2); color:#fff;">Verre</button>
+    <button data-mat="metal" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#ccc;">Métal</button>
+    <button data-mat="wire" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#ccc;">Fil</button>
+  </div>
+  <div id="portal-controls" style="display:none; gap:6px; flex-wrap:wrap; background:rgba(10,12,20,0.72); padding:6px; border-radius:10px; backdrop-filter:blur(8px); border:1px solid rgba(255,255,255,0.14);">
+    <button data-fx="invert" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:rgba(125,249,255,0.28); color:#fff;">Négatif</button>
+    <button data-fx="thermal" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#ccc;">Thermique</button>
+    <button data-fx="pixelate" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#ccc;">Pixel</button>
+    <button data-fx="sketch" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#ccc;">Croquis</button>
+    <button data-fx="glitch" style="padding:4px 8px; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#ccc;">Glitch</button>
+  </div>
+`;
+document.body.appendChild(panel);
+
+const btnObj = panel.querySelector('#btn-obj');
+const btnPortal = panel.querySelector('#btn-portal');
+const objControls = panel.querySelector('#obj-controls');
+const matControls = panel.querySelector('#mat-controls');
+const portalControls = panel.querySelector('#portal-controls');
+
+function setMode(m) {
+  interactionMode = m;
+  grabbedBody = null;
+  prevGrabPos = null;
+  btnObj.style.background = m === 'object' ? '#7df9ff' : 'transparent';
+  btnObj.style.color = m === 'object' ? '#05060a' : '#e8ecf5';
+  btnPortal.style.background = m === 'portal' ? '#7df9ff' : 'transparent';
+  btnPortal.style.color = m === 'portal' ? '#05060a' : '#e8ecf5';
+  objControls.style.display = m === 'object' ? 'flex' : 'none';
+  matControls.style.display = m === 'object' ? 'flex' : 'none';
+  portalControls.style.display = m === 'portal' ? 'flex' : 'none';
 }
-const pGeo = new THREE.BufferGeometry();
-pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-const pMat = new THREE.PointsMaterial({
-  color: 0x7df9ff,
-  size: 3,
-  transparent: true,
-  opacity: 0.75,
-  depthTest: false,
+btnObj.onclick = () => setMode('object');
+btnPortal.onclick = () => setMode('portal');
+
+panel.querySelector('#btn-add').onclick = () => spawnBody(view.W * (0.25 + Math.random() * 0.5), view.H * 0.28);
+panel.querySelector('#btn-del').onclick = () => removeLastBody();
+panel.querySelector('#btn-clear').onclick = () => clearBodies();
+
+panel.querySelectorAll('[data-mat]').forEach((btn) => {
+  btn.onclick = () => {
+    materialMode = btn.dataset.mat;
+    for (const b of bodies) b.fig.setMaterialMode?.(materialMode);
+    panel.querySelectorAll('[data-mat]').forEach((b) => {
+      b.style.background = b === btn ? 'rgba(255,255,255,0.2)' : 'transparent';
+      b.style.color = b === btn ? '#fff' : '#ccc';
+    });
+  };
 });
-const particles = new THREE.Points(pGeo, pMat);
-particles.frustumCulled = false;
-scene.add(particles);
+
+panel.querySelectorAll('[data-fx]').forEach((btn) => {
+  btn.onclick = () => {
+    portalFilter = btn.dataset.fx;
+    panel.querySelectorAll('[data-fx]').forEach((b) => {
+      b.style.background = b === btn ? 'rgba(125,249,255,0.28)' : 'transparent';
+      b.style.color = b === btn ? '#fff' : '#ccc';
+    });
+  };
+});
+
+// --- Gestion des objets 3D (Ajouter / Supprimer) ----------------------------
+function spawnBody(x, y, sides = Math.floor(Math.random() * 6)) {
+  if (bodies.length >= CFG.maxObjects) removeBody(bodies[0]);
+  const fig = createFigure(scene);
+  fig.setSides(sides);
+  fig.setMaterialMode?.(materialMode);
+  fig.resize(view.W, view.H);
+
+  const body = {
+    fig,
+    x,
+    y,
+    vx: (Math.random() - 0.5) * 180,
+    vy: -140,
+    r: CFG.baseRadius,
+    sides,
+    q: new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(Math.random() * 2, Math.random() * 2, Math.random() * 2)
+    ),
+    omega: new THREE.Vector3((Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, 0),
+    poses: [],
+  };
+  bodies.push(body);
+  return body;
+}
+
+function removeBody(target) {
+  const idx = bodies.indexOf(target);
+  if (idx === -1) return;
+  if (grabbedBody === target) {
+    grabbedBody = null;
+    prevGrabPos = null;
+  }
+  target.fig.place([{ x: -9999, y: -9999, r: 0, q: new THREE.Quaternion() }], 0, 0);
+  bodies.splice(idx, 1);
+}
+
+function removeLastBody() {
+  if (bodies.length) removeBody(bodies[bodies.length - 1]);
+}
+
+function clearBodies() {
+  while (bodies.length) removeBody(bodies[0]);
+}
+
+addEventListener('keydown', (e) => {
+  if (e.code === 'KeyA') spawnBody(view.W * (0.25 + Math.random() * 0.5), view.H * 0.28);
+  if (e.code === 'KeyX') removeLastBody();
+  if (e.code === 'KeyC') clearBodies();
+  if (e.code === 'KeyP') setMode(interactionMode === 'portal' ? 'object' : 'portal');
+  if (e.code === 'KeyF' && interactionMode === 'portal') {
+    const next = (FILTERS.indexOf(portalFilter) + 1) % FILTERS.length;
+    portalFilter = FILTERS[next];
+  }
+});
 
 function resize() {
   view.W = innerWidth;
@@ -65,174 +192,192 @@ function resize() {
   skeleton.height = view.H * dpr;
   sk.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+  fxCanvas.width = Math.max(1, Math.floor(view.W / 2));
+  fxCanvas.height = Math.max(1, Math.floor(view.H / 2));
+
   camera.aspect = view.W / view.H;
   camera.position.set(view.W / 2, -view.H / 2, view.H / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
   camera.updateProjectionMatrix();
-  figure.resize(view.W, view.H);
+  for (const b of bodies) b.fig.resize(view.W, view.H);
 }
 addEventListener('resize', resize);
 resize();
 
-// --- État de la simulation --------------------------------------------------
-const pos = { x: view.W / 2, y: view.H / 2 };
-const vel = { x: 0, y: 0 };
-let radius = 90;
-let scale = 1;
-let scaleV = 0;
-let scaleTarget = 1;
-let pop = 1;
-let popV = 0;
-let shockwave = 0; // onde de choc quand on ouvre brusquement la 2e main
-let visibility = 0;
-let sides = -1;
-let spinY = 0;
-let modeLabel = 'Flottaison';
-
-const omega = new THREE.Vector3();
-const qUser = new THREE.Quaternion();
-const qTilt = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.5);
-const qSpin = new THREE.Quaternion();
-const qBank = new THREE.Quaternion();
-const qMagnet = new THREE.Quaternion(); // inclinaison magnétique vers la 2e main
+// --- Physique & Manipulation (Attraper / Lancer / Corbeille) ----------------
 const dq = new THREE.Quaternion();
 const axis = new THREE.Vector3();
-const euler = new THREE.Euler();
-const Y = new THREE.Vector3(0, 1, 0);
-const poses = [];
 
-function step(input, dt, t) {
-  const { lead, tool, hands } = input;
-  const toolPts = hands[1]; // points de la 2e main si visible
+function stepObjects(input, dt) {
+  const { hands } = input;
+  const hand = hands[1] || hands[0]; // utilise la 2e main si visible, sinon la 1re
 
-  // Détecte si la 2e main est en mode "Aimant / Drag" (pince près de la figure)
-  let isGrabbing = false;
-  let grabX = pos.x;
-  let grabY = pos.y;
-  if (toolPts && tool?.fresh) {
-    const tip = toolPts[8]; // bout de l'index de la 2e main
-    const dist = Math.hypot(tip.x - pos.x, tip.y - pos.y);
-    if (tool.open < 0.3 && dist < Math.max(120, radius * scale * 1.4)) {
-      isGrabbing = true;
-      grabX = tip.x;
-      grabY = tip.y;
-    }
-  }
+  if (hand) {
+    const tip = hand[8];
+    const thumb = hand[4];
+    const isPinching = Math.hypot(tip.x - thumb.x, tip.y - thumb.y) < 46;
 
-  // 1. POSITION : attrapée par la 2e main, OU portée par la 1re main
-  if (isGrabbing) {
-    modeLabel = 'Aimant (Déplacement)';
-    vel.x += (260 * (grabX - pos.x) - 20 * vel.x) * dt;
-    vel.y += (260 * (grabY - pos.y) - 20 * vel.y) * dt;
-    visibility += (1 - visibility) * (1 - Math.exp(-8 * dt));
-  } else if (lead) {
-    modeLabel = tool?.fresh ? 'Contrôle 2e main' : 'Flottaison';
-    radius += (lead.size * CFG.radius - radius) * (1 - Math.exp(-10 * dt));
-    const tx = lead.x + Math.cos(t * 1.7) * lead.size * 0.12;
-    const ty = lead.y - lead.size * CFG.hover + Math.sin(t * 2.3) * lead.size * 0.08;
-    if (visibility < 0.05) {
-      pos.x = tx;
-      pos.y = ty;
-      vel.x = vel.y = 0;
-      pop = 0.3;
-    }
-    vel.x += (CFG.followK * (tx - pos.x) - CFG.followC * vel.x) * dt;
-    vel.y += (CFG.followK * (ty - pos.y) - CFG.followC * vel.y) * dt;
-    visibility += (1 - visibility) * (1 - Math.exp(-8 * dt));
-
-    if (lead.fingers !== sides) {
-      const first = sides < 0;
-      sides = lead.fingers;
-      figure.setSides(sides);
-      if (!first) {
-        popV += 5;
-        omega.y += 5;
+    if (isPinching) {
+      if (!grabbedBody) {
+        // Cherche l'objet le plus proche de la pince
+        let best = null;
+        let bestD = CFG.grabRadius;
+        for (const b of bodies) {
+          const d = Math.hypot(tip.x - b.x, tip.y - b.y);
+          if (d < bestD) {
+            bestD = d;
+            best = b;
+          }
+        }
+        if (best) {
+          grabbedBody = best;
+          prevGrabPos = { x: tip.x, y: tip.y };
+          grabVel.x = grabVel.y = 0;
+        }
+      } else if (prevGrabPos && dt > 0) {
+        grabVel.x = (tip.x - prevGrabPos.x) / dt;
+        grabVel.y = (tip.y - prevGrabPos.y) / dt;
+        grabbedBody.x += (tip.x - grabbedBody.x) * 0.45;
+        grabbedBody.y += (tip.y - grabbedBody.y) * 0.45;
+        grabbedBody.vx = grabVel.x * 0.65;
+        grabbedBody.vy = grabVel.y * 0.65;
+        grabbedBody.omega.y += grabVel.x * 0.002 * dt;
+        grabbedBody.omega.x += grabVel.y * 0.002 * dt;
+        prevGrabPos.x = tip.x;
+        prevGrabPos.y = tip.y;
+      }
+    } else if (grabbedBody) {
+      // Relâché : si l'objet est dans la zone corbeille (en bas), on le supprime !
+      if (grabbedBody.y > view.H - 95) {
+        removeBody(grabbedBody);
+      } else {
+        // Sinon on le lance avec son élan
+        grabbedBody.vx = clamp(grabVel.x * 0.9, -1800, 1800);
+        grabbedBody.vy = clamp(grabVel.y * 0.9, -1800, 1800);
+        grabbedBody = null;
+        prevGrabPos = null;
       }
     }
-  } else {
-    modeLabel = 'Chute libre';
-    vel.y += CFG.gravity * dt;
-    visibility *= Math.exp(-4 * dt);
-  }
-  pos.x += vel.x * dt;
-  pos.y += vel.y * dt;
-
-  // 2. MANIPULATIONS AVEC LA 2E MAIN
-  let magnetX = 0;
-  let magnetY = 0;
-  if (tool?.fresh) {
-    // a) Taille (si on n'est pas en train d'attraper la figure)
-    if (!isGrabbing) {
-      scaleTarget = CFG.scaleMin + (CFG.scaleMax - CFG.scaleMin) * tool.open;
-    }
-
-    // b) Onde de choc si on ouvre brusquement la 2e main
-    if (tool.openRate > 2.2) {
-      shockwave = Math.min(1, shockwave + 0.45);
-      popV += 8;
-      omega.y += 6;
-      modeLabel = 'Onde de choc !';
-    }
-
-    // c) Rotation (flick) + torsion du poignet
-    const steady = 1 - smoothstep(1, 2.5, Math.abs(tool.openRate));
-    const r = Math.max(40, radius * scale);
-    const wSwipe = smoothstep(150, 900, Math.hypot(tool.vx, tool.vy)) * steady;
-    const kSwipe = 1 - Math.exp(-14 * wSwipe * dt);
-    omega.x += ((tool.vy / r) * CFG.spinGain - omega.x) * kSwipe;
-    omega.y += ((tool.vx / r) * CFG.spinGain - omega.y) * kSwipe;
-    const kTwist = 1 - Math.exp(-14 * smoothstep(1, 5, Math.abs(tool.twist)) * steady * dt);
-    omega.z += (-tool.twist * CFG.spinGain - omega.z) * kTwist;
-
-    // d) Inclinaison magnétique vers la position de la 2e main
-    if (toolPts) {
-      const tip = toolPts[8];
-      magnetX = clamp((tip.y - pos.y) * 0.002, -0.55, 0.55);
-      magnetY = clamp((tip.x - pos.x) * 0.002, -0.55, 0.55);
-    }
+  } else if (grabbedBody) {
+    grabbedBody = null;
+    prevGrabPos = null;
   }
 
-  scaleV += (320 * (scaleTarget - scale) - 20 * scaleV) * dt;
-  scale += scaleV * dt;
-  popV += (260 * (1 - pop) - 14 * popV) * dt;
-  pop += popV * dt;
-  shockwave *= Math.exp(-3.5 * dt);
+  for (const b of bodies) {
+    if (b !== grabbedBody) {
+      b.vy += CFG.gravity * dt;
+      b.vx *= Math.pow(CFG.airDrag, dt * 60);
+      b.vy *= Math.pow(CFG.airDrag, dt * 60);
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
 
-  omega.clampLength(0, 22).multiplyScalar(Math.exp(-CFG.spinFriction * dt));
-  const angle = omega.length() * dt;
-  if (angle > 1e-6) qUser.premultiply(dq.setFromAxisAngle(axis.copy(omega).normalize(), angle)).normalize();
-  spinY += CFG.idleSpin * dt;
-  qSpin.setFromAxisAngle(Y, spinY);
-  qBank.setFromEuler(euler.set(clamp(vel.y * 0.00045, -0.5, 0.5), 0, clamp(vel.x * 0.00045, -0.5, 0.5)));
-  qMagnet.slerp(new THREE.Quaternion().setFromEuler(new THREE.Euler(magnetX, magnetY, 0)), 1 - Math.exp(-10 * dt));
+      if (b.x - b.r < 0) {
+        b.x = b.r;
+        b.vx = Math.abs(b.vx) * CFG.bounce;
+      } else if (b.x + b.r > view.W) {
+        b.x = view.W - b.r;
+        b.vx = -Math.abs(b.vx) * CFG.bounce;
+      }
+      if (b.y - b.r < 0) {
+        b.y = b.r;
+        b.vy = Math.abs(b.vy) * CFG.bounce;
+      } else if (b.y + b.r > view.H) {
+        b.y = view.H - b.r;
+        b.vy = -Math.abs(b.vy) * CFG.bounce;
+        b.vx *= 0.95;
+      }
+    }
 
-  figure.update(dt);
-
-  // 3. PARTICULES ORBITALES (s'écartent lors d'une onde de choc)
-  const spinBoost = 1 + omega.length() * 0.35;
-  const activeR = Math.max(10, radius * scale * pop);
-  const waveExpand = 1 + shockwave * 1.1;
-  for (let i = 0; i < PARTICLE_COUNT; i++) {
-    const p = pData[i];
-    p.angle += p.speed * spinBoost * dt;
-    const pr = activeR * p.radius * waveExpand;
-    pPos[i * 3] = pos.x + Math.cos(p.angle) * pr;
-    pPos[i * 3 + 1] = -pos.y + p.yOff * activeR * 0.7 + Math.sin(t * 2 + i) * 4;
-    pPos[i * 3 + 2] = Math.sin(p.angle) * pr;
+    b.omega.clampLength(0, 14).multiplyScalar(Math.exp(-CFG.spinFriction * dt));
+    const angle = b.omega.length() * dt;
+    if (angle > 1e-6) b.q.premultiply(dq.setFromAxisAngle(axis.copy(b.omega).normalize(), angle)).normalize();
+    b.fig.update(dt);
   }
-  pGeo.attributes.position.needsUpdate = true;
-  pMat.color.copy(figure.color);
-  pMat.opacity = visibility * (0.7 + shockwave * 0.3);
 }
 
-function present() {
-  const pose = poses.length > figure.ghosts ? poses.pop() : { q: new THREE.Quaternion() };
-  pose.x = pos.x;
-  pose.y = -pos.y;
-  pose.r = Math.max(1, radius * scale * pop);
-  pose.q.copy(qBank).multiply(qMagnet).multiply(qUser).multiply(qTilt).multiply(qSpin);
-  poses.unshift(pose);
-  figure.place(poses, visibility, 0); // contour 100% net
+function presentObjects() {
+  for (const b of bodies) {
+    const isVisible = interactionMode === 'object';
+    b.fig.place([{ x: b.x, y: -b.y, r: b.r, q: b.q }], isVisible ? 1 : 0, 0);
+  }
   sceneCanvas.style.filter = 'none';
+}
+
+// --- Rendu du MODE PORTAIL (triangle vidéo filtré) -------------------------
+function drawPortal(hands) {
+  if (hands.length < 2 || !video.videoWidth) return;
+
+  // 3 sommets du triangle : pouce & index de la 1re main + index de la 2e main
+  const p1 = hands[0][4];
+  const p2 = hands[0][8];
+  const p3 = hands[1][8];
+
+  const fw = fxCanvas.width;
+  const fh = fxCanvas.height;
+
+  // Dessine la webcam en miroir sur le canvas d'effet
+  fxCtx.save();
+  fxCtx.scale(-1, 1);
+  fxCtx.drawImage(video, -fw, 0, fw, fh);
+  fxCtx.restore();
+
+  if (portalFilter === 'pixelate') {
+    const smallW = Math.max(16, Math.floor(fw / 14));
+    const smallH = Math.max(16, Math.floor(fh / 14));
+    fxCtx.imageSmoothingEnabled = false;
+    fxCtx.drawImage(fxCanvas, 0, 0, fw, fh, 0, 0, smallW, smallH);
+    fxCtx.drawImage(fxCanvas, 0, 0, smallW, smallH, 0, 0, fw, fh);
+    fxCtx.imageSmoothingEnabled = true;
+  } else {
+    const img = fxCtx.getImageData(0, 0, fw, fh);
+    const d = img.data;
+    if (portalFilter === 'invert') {
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = 255 - d[i];
+        d[i + 1] = 255 - d[i + 1];
+        d[i + 2] = 255 - d[i + 2];
+      }
+    } else if (portalFilter === 'thermal') {
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) / 255;
+        d[i] = clamp(lum * 2.2 * 255, 0, 255);
+        d[i + 1] = clamp((lum - 0.25) * 2.0 * 255, 0, 255);
+        d[i + 2] = clamp((1 - lum * 1.4) * 255, 0, 255);
+      }
+    } else if (portalFilter === 'sketch') {
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+        const v = lum > 110 ? 245 : 30;
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+    } else if (portalFilter === 'glitch') {
+      const shift = 16;
+      for (let i = 0; i < d.length - shift; i += 4) {
+        d[i] = d[i + shift]; // décale le canal rouge
+      }
+    }
+    fxCtx.putImageData(img, 0, 0);
+  }
+
+  // Découpe le triangle sur l'écran principal
+  sk.save();
+  sk.beginPath();
+  sk.moveTo(p1.x, p1.y);
+  sk.lineTo(p2.x, p2.y);
+  sk.lineTo(p3.x, p3.y);
+  sk.closePath();
+  sk.clip();
+  sk.drawImage(fxCanvas, 0, 0, view.W, view.H);
+  sk.restore();
+
+  // Bordure lumineuse du portail
+  sk.strokeStyle = '#7df9ff';
+  sk.lineWidth = 3;
+  sk.beginPath();
+  sk.moveTo(p1.x, p1.y);
+  sk.lineTo(p2.x, p2.y);
+  sk.lineTo(p3.x, p3.y);
+  sk.closePath();
+  sk.stroke();
 }
 
 const BONES = [
@@ -240,8 +385,22 @@ const BONES = [
   [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
 ];
 
-function drawHands(hands) {
+function drawOverlay(hands) {
   sk.clearRect(0, 0, view.W, view.H);
+
+  if (interactionMode === 'portal') {
+    drawPortal(hands);
+  } else if (grabbedBody) {
+    // Zone corbeille en bas quand on tient un objet
+    const inTrash = grabbedBody.y > view.H - 95;
+    sk.fillStyle = inTrash ? 'rgba(255,80,80,0.45)' : 'rgba(255,80,80,0.18)';
+    sk.fillRect(0, view.H - 90, view.W, 90);
+    sk.fillStyle = '#fff';
+    sk.font = '14px -apple-system, sans-serif';
+    sk.textAlign = 'center';
+    sk.fillText('Relâchez ici pour supprimer l’objet', view.W / 2, view.H - 40);
+  }
+
   hands.forEach((pts, i) => {
     sk.strokeStyle = sk.fillStyle = i === 0 ? 'rgba(125,249,255,0.65)' : 'rgba(255,107,214,0.8)';
     sk.lineWidth = 1.2;
@@ -259,25 +418,8 @@ function drawHands(hands) {
   });
 }
 
-function demoInput(t) {
-  const fast = Math.sin(t * 0.5) > 0.3 ? 2 : 0.6;
-  return {
-    lead: {
-      x: view.W / 2 + Math.sin(t * 1.1 * fast) * view.W * 0.25,
-      y: view.H * 0.7 + Math.cos(t * 0.8) * view.H * 0.08,
-      size: 110,
-      fingers: Math.floor(t / 2) % 6,
-    },
-    tool: t % 12 > 6 && {
-      open: 0.5 + 0.5 * Math.sin(t * 1.5),
-      openRate: 0.75 * Math.cos(t * 1.5),
-      vx: 700 * Math.sin(t * 2),
-      vy: 0,
-      twist: 0,
-      fresh: true,
-    },
-    hands: [],
-  };
+function demoInput() {
+  return { lead: null, tool: null, hands: [] };
 }
 
 async function openCamera() {
@@ -292,7 +434,7 @@ async function openCamera() {
 async function main() {
   let read;
   if (new URLSearchParams(location.search).has('demo')) {
-    read = (now) => demoInput(now / 1000);
+    read = () => demoInput();
   } else {
     const [, tracker] = await Promise.all([openCamera(), startTracking(video, view)]);
     read = tracker.read;
@@ -309,18 +451,23 @@ async function main() {
     const input = read(now);
 
     const dt = Math.min(rawDt, 0.05);
-    const n = Math.max(1, Math.ceil(dt / (1 / 120)));
-    for (let i = 0; i < n; i++) step(input, dt / n, now / 1000 - dt + ((i + 1) * dt) / n);
+    if (interactionMode === 'object') {
+      const n = Math.max(1, Math.ceil(dt / (1 / 120)));
+      for (let i = 0; i < n; i++) stepObjects(input, dt / n);
+    }
 
-    present();
+    presentObjects();
     renderer.render(scene, camera);
-    drawHands(input.hands);
+    drawOverlay(input.hands);
 
     fps += (1 / Math.max(rawDt, 1e-3) - fps) * 0.05;
     if (frame++ % 10 === 0) {
-      statusEl.style.opacity = input.lead ? 0 : 1;
-      statusEl.textContent = 'Montrez une main pour faire apparaître la figure';
-      hud.textContent = `${modeLabel} · forme: ${input.lead ? input.lead.fingers : '-'} · taille: ×${scale.toFixed(2)} · ${fps.toFixed(0)} fps`;
+      statusEl.style.opacity = interactionMode === 'portal' && input.hands.length < 2 ? 0.85 : 0;
+      statusEl.textContent = 'Mode Portail : montrez vos 2 mains pour ouvrir le triangle';
+      hud.textContent =
+        interactionMode === 'portal'
+          ? `Portail · filtre: ${FILTER_LABELS[portalFilter]} [F] · ${fps.toFixed(0)} fps`
+          : `Objets: ${bodies.length}/${CFG.maxObjects} · [A] Ajouter · [X] Suppr. · Pincer pour attraper/lancer · ${fps.toFixed(0)} fps`;
     }
   }
   requestAnimationFrame(loop);
